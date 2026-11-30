@@ -12,7 +12,9 @@ import {
   scanSettingsProblem,
   scanSize,
   sweepDegrees,
+  scanWarning,
   sweepMicrosteps,
+  testVerdict,
   toCsv,
   toPoint,
 } from "@/lib/sketchLine";
@@ -23,6 +25,9 @@ import { isWebSerialAvailable, openByteLink, openWebSerial, type Transport } fro
 type Phase = "disconnected" | "connecting" | "ready" | "scanning" | "done";
 
 const READY_TIMEOUT_MS = 5000;
+const TEST_READINGS = 10;
+// One test reading takes the sketch about a quarter of a second.
+const TEST_READING_TIMEOUT_MS = 2000;
 
 const button =
   "rounded-md bg-zinc-800 px-3 py-1.5 text-sm text-zinc-100 hover:bg-zinc-700 disabled:opacity-40 disabled:hover:bg-zinc-800";
@@ -73,7 +78,9 @@ function Setting(props: {
 }
 
 function describe(r: Reading): string {
-  return r.cm === null ? `${r.volts} V, out of range` : `${r.cm} cm`;
+  if (r.invalid) return `${r.volts} V, invalid (check the sensor wiring)`;
+  if (r.cm === null) return `${r.volts} V, out of range`;
+  return r.unstable ? `${r.cm} cm, unstable` : `${r.cm} cm`;
 }
 
 export function ScanApp() {
@@ -85,6 +92,10 @@ export function ScanApp() {
   const [sweepDeg, setSweepDeg] = useStoredNumber("rlk-x-sweep", 45);
   const [yRow, setYRow] = useStoredNumber("rlk-y-row", 10);
   const [maxCm, setMaxCm] = useStoredNumber("rlk-max-cm", NaN);
+  const [offsetCm, setOffsetCm] = useStoredNumber("rlk-offset-cm", 0);
+  const [testing, setTesting] = useState(false);
+  // Resolves with the next test reading the Arduino sends back.
+  const testWaiterRef = useRef<((r: Reading) => void) | null>(null);
   // The sweep the current scan used, so its points stay centred if the setting changes.
   const [scanSweep, setScanSweep] = useState(sweepDeg);
   const [unsaved, setUnsaved] = useState(false);
@@ -102,11 +113,16 @@ export function ScanApp() {
   const size = settingsProblem ? null : scanSize(sweepDeg, yRow);
   const allPoints = useMemo(
     () =>
-      readings.map((r) => toPoint(r, tiltSpan, scanSweep)).filter((p): p is Point => p !== null),
-    [readings, tiltSpan, scanSweep],
+      readings
+        .map((r) => toPoint(r, tiltSpan, scanSweep, offsetCm))
+        .filter((p): p is Point => p !== null),
+    [readings, tiltSpan, scanSweep, offsetCm],
   );
   const points = useMemo(() => nearPoints(allPoints, maxCm), [allPoints, maxCm]);
   const hidden = allPoints.length - points.length;
+  const invalidCount = readings.filter((r) => r.invalid).length;
+  const unstableCount = readings.filter((r) => r.unstable).length;
+  const warning = scanWarning(readings);
   const row = readings.at(-1);
 
   const go = (next: Phase) => {
@@ -164,6 +180,10 @@ export function ScanApp() {
     const reading = parseLine(line);
     if (!reading) return;
     setLast(reading);
+    if (reading.row === null && testWaiterRef.current) {
+      testWaiterRef.current(reading);
+      testWaiterRef.current = null;
+    }
     if (reading.row !== null) {
       setReadings((prev) => [...prev, reading]);
       setUnsaved(true);
@@ -216,6 +236,26 @@ export function ScanApp() {
   };
 
   const send = (command: string) => transportRef.current?.write(command);
+
+  // Takes readings one at a time without moving, then says whether they're steady.
+  const testReadings = async () => {
+    setTesting(true);
+    setMessage(`Taking ${TEST_READINGS} readings. Keep the scanner and the target still.`);
+    const results: Reading[] = [];
+    for (let i = 0; i < TEST_READINGS; i++) {
+      const next = new Promise<Reading | null>((resolve) => {
+        testWaiterRef.current = resolve;
+        setTimeout(() => resolve(null), TEST_READING_TIMEOUT_MS);
+      });
+      await send("t");
+      const reading = await next;
+      if (!reading) break;
+      results.push(reading);
+    }
+    testWaiterRef.current = null;
+    setTesting(false);
+    setMessage(testVerdict(results));
+  };
 
   // Uploads this site's copy of firmware/scanner, then connects to it.
   const updateArduino = async () => {
@@ -276,7 +316,7 @@ export function ScanApp() {
   };
 
   const save = () => {
-    const csv = toCsv(readings, tiltSpan, scanSweep);
+    const csv = toCsv(readings, tiltSpan, scanSweep, offsetCm);
     const url = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
     const link = document.createElement("a");
     link.href = url;
@@ -304,8 +344,13 @@ export function ScanApp() {
             New scan
           </button>
         )}
-        <button type="button" className={button} disabled={phase !== "ready"} onClick={() => send("t")}>
-          Test reading
+        <button
+          type="button"
+          className={button}
+          disabled={phase !== "ready" || testing}
+          onClick={testReadings}
+        >
+          {testing ? "Testing..." : `Test ${TEST_READINGS} readings`}
         </button>
         {scanning ? (
           <button type="button" className={primaryButton} onClick={() => send("q")}>
@@ -349,6 +394,12 @@ export function ScanApp() {
           value={maxCm}
           onChange={setMaxCm}
         />
+        <Setting
+          label="Sensor offset from pivot"
+          unit="cm"
+          value={offsetCm}
+          onChange={setOffsetCm}
+        />
         <span className="text-sm text-zinc-400">
           {size
             ? `${size.rows} rows × ${size.pointsPerRow} points, about ${size.minutes} min`
@@ -366,9 +417,12 @@ export function ScanApp() {
         {row ? `Row ${row.row}/${row.rows} · ` : ""}
         {points.length} points from {readings.length} readings
         {hidden > 0 ? ` (${hidden} farther points hidden)` : ""}
+        {invalidCount > 0 ? ` · ${invalidCount} invalid` : ""}
+        {unstableCount > 0 ? ` · ${unstableCount} unstable` : ""}
         {last ? ` · last reading ${describe(last)}` : ""}
         {readings.length > 0 && Number.isNaN(tiltSpan) ? " · set the tilt angle to see the points" : ""}
       </p>
+      {warning && <p className="text-sm text-amber-300">{warning}</p>}
 
       <div className="min-h-[60vh] flex-1">
         <PointCloud points={points} />

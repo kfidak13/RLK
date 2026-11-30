@@ -29,7 +29,9 @@ X is pan (a 45° sweep) and Y is tilt, as set in the owner's sketch.
 ## Firmware
 `firmware/scanner/scanner.ino` is the owner's own sketch; keep it as written unless asked.
 It runs the whole scan itself (46 rows × 26 points) and prints one line per point at 115200:
-`Row 3/46 | X: 12.4 deg | Y: 20 microsteps | ADC: 412 | Voltage: 2.013 V | Distance: 34.2 cm (approx)`.
+`Row 3/46 | X: 12.4 deg | Y: 20 microsteps | ADC: 412 | Voltage: 2.013 V | Distance: 34.2 cm (approx) | Spread: 0.015 V`.
+Each point is the median of 5 samples; if they spread more than 0.15 V it retries up to twice,
+then adds `| Unstable`.
 Commands: `t` test reading, `s` start, `q` stop, `x <microsteps>` X sweep per row (16-800,
 default 400 = 45°), `y <microsteps>` Y per row (1-450, default 10). It scans once per reset.
 X angles use 800 microsteps = 90°.

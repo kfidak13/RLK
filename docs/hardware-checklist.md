@@ -33,7 +33,8 @@ With the 12V off, move Y (tilt) to its lower endpoint and X (pan) to the start o
 ## 4. Scan
 
 1. Turn on the 12V and press **Connect**. Connecting restarts the Arduino, which locks the motors.
-2. Press **Test reading** with something 20-60 cm in front of the sensor, to check the distance looks right.
+2. Aim at something flat and matte, like cardboard, about 20 cm away, and press **Test 10 readings**. The page takes 10 readings without moving and says whether they're steady. Invalid readings mean a loose sensor wire: wiggle the cable while testing to find it. Readings that jump around mean the scanner or target is moving, or the surface is shiny, clear or curved. Scan the flat cardboard first: it should come out as a flat patch.
+   - Keep objects about 25-35 cm away. Closer than that, the sensor's position on the mount bends the shape. If you measure how far the sensor's front sits from where the two motors' axes cross, enter it as **Sensor offset from pivot**.
 3. Set **X sweep per row** (how far it pans across each row, up to 90°) and **Y per row** (how far it tilts between rows, in microsteps; smaller means more rows). The page shows how many rows and points that makes and roughly how long it takes. The defaults, 45° and 10, give 46 rows in about 10 minutes.
 4. Press **Start**, which sends those settings to the Arduino and begins. Press **Stop** to end early.
 5. Press **Save CSV** when it's done.

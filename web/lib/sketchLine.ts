@@ -8,6 +8,13 @@ export type Reading = {
   adc: number;
   volts: number;
   cm: number | null;
+  // Almost no signal (the sketch's "Invalid signal"), which usually means a wiring or power
+  // problem. Out of range is different: the sensor saw nothing between 10 and 80 cm.
+  invalid: boolean;
+  // How far apart the sketch's samples for this point were, in volts (null from older sketches),
+  // and whether they still disagreed after its retries.
+  spreadV: number | null;
+  unstable: boolean;
 };
 
 export type Point = { x: number; y: number; z: number; cm: number };
@@ -44,6 +51,7 @@ export function scanSize(sweepDeg: number, yRowMicrosteps: number) {
 
 const POSITION = /Row (\d+)\/(\d+) \| X: (-?[\d.]+) deg \| Y: (-?\d+) microsteps/;
 const DISTANCE = /ADC: (\d+) \| Voltage: ([\d.]+) V \| Distance: (?:([\d.]+) cm)?/;
+const SPREAD = /\| Spread: ([\d.]+) V/;
 
 export function parseLine(line: string): Reading | null {
   const distance = DISTANCE.exec(line);
@@ -57,7 +65,49 @@ export function parseLine(line: string): Reading | null {
     adc: Number(distance[1]),
     volts: Number(distance[2]),
     cm: distance[3] === undefined ? null : Number(distance[3]),
+    invalid: line.includes("Invalid signal"),
+    spreadV: SPREAD.test(line) ? Number(SPREAD.exec(line)![1]) : null,
+    unstable: line.includes("| Unstable"),
   };
+}
+
+const range = (values: number[]) => ({ min: Math.min(...values), max: Math.max(...values) });
+const MAX_STEADY_SPREAD_CM = 2;
+const SCAN_WARNING_FRACTION = 0.05;
+const UNSTABLE_WARNING_FRACTION = 0.1;
+
+// What a batch of test readings at one target says about the sensor.
+export function testVerdict(readings: Reading[]): string {
+  const n = readings.length;
+  if (n === 0) return "No readings came back. Check the sketch is uploaded and the Serial Monitor is closed.";
+  const invalid = readings.filter((r) => r.invalid).length;
+  if (invalid > 0)
+    return `${invalid} of ${n} readings were invalid (almost no signal). Check the sensor's signal and power wires: wiggle the cable while testing to find a loose one.`;
+  const distances = readings.flatMap((r) => (r.cm === null ? [] : [r.cm]));
+  const outOfRange = n - distances.length;
+  if (outOfRange > 0)
+    return `${outOfRange} of ${n} readings were out of range. Aim at something flat and matte 20-60 cm away.`;
+  const unstable = readings.filter((r) => r.unstable);
+  if (unstable.length > 0) {
+    const worst = Math.max(...unstable.map((r) => r.spreadV ?? 0));
+    return `${unstable.length} of ${n} readings were unstable: the sensor's samples disagreed by up to ${worst} V. Keep the scanner and target still, and try a matte surface.`;
+  }
+  const { min, max } = range(distances);
+  const spread = Math.round((max - min) * 10) / 10;
+  if (spread > MAX_STEADY_SPREAD_CM)
+    return `Readings vary by ${spread} cm (${min}–${max} cm). Keep the scanner and target still; a shiny, clear or curved surface can also cause this.`;
+  return `Steady: ${min}–${max} cm across ${n} readings.`;
+}
+
+// Invalid readings in a scan usually mean a sensor wire is losing contact as the mount moves.
+export function scanWarning(readings: Reading[]): string | null {
+  const invalid = readings.filter((r) => r.invalid).length;
+  if (invalid > 0 && invalid >= readings.length * SCAN_WARNING_FRACTION)
+    return `${invalid} readings in this scan were invalid (almost no signal), which usually means a sensor wire is losing contact as the mount moves. Check and secure the sensor's wires.`;
+  const unstable = readings.filter((r) => r.unstable).length;
+  if (unstable > 0 && unstable >= readings.length * UNSTABLE_WARNING_FRACTION)
+    return `${unstable} readings in this scan were unstable (the sensor's samples disagreed), so some points may be in the wrong place. Check the mount isn't wobbling, and try a matte surface.`;
+  return null;
 }
 
 export type SketchSettings = { xSweepMicrosteps: number; yRowMicrosteps: number };
@@ -70,16 +120,24 @@ export function parseSettings(line: string): SketchSettings | null {
   return m ? { xSweepMicrosteps: Number(m[1]), yRowMicrosteps: Number(m[2]) } : null;
 }
 
-export function toPoint(r: Reading, tiltSpanDeg: number, sweepDeg: number): Point | null {
+// offsetCm: how far the sensor's front sits from where the pan and tilt axes cross. It's
+// added along the beam, which matters most at close range. Blank (NaN) means none.
+export function toPoint(
+  r: Reading,
+  tiltSpanDeg: number,
+  sweepDeg: number,
+  offsetCm = 0,
+): Point | null {
   if (r.cm === null || r.xDeg === null || r.yMicrosteps === null) return null;
   if (!Number.isFinite(tiltSpanDeg)) return null;
   const pan = ((r.xDeg - sweepDeg / 2) * Math.PI) / 180;
   const tiltDeg = (r.yMicrosteps * tiltSpanDeg) / Y_TRAVEL_MICROSTEPS - tiltSpanDeg / 2;
   const tilt = (tiltDeg * Math.PI) / 180;
+  const distance = r.cm + (Number.isFinite(offsetCm) ? offsetCm : 0);
   return {
-    x: r.cm * Math.cos(tilt) * Math.sin(pan),
-    y: r.cm * Math.sin(tilt),
-    z: r.cm * Math.cos(tilt) * Math.cos(pan),
+    x: distance * Math.cos(tilt) * Math.sin(pan),
+    y: distance * Math.sin(tilt),
+    z: distance * Math.cos(tilt) * Math.cos(pan),
     cm: r.cm,
   };
 }
@@ -92,9 +150,14 @@ export function nearPoints(points: Point[], maxCm: number): Point[] {
 const cell =(v: number | null | undefined) => (v === null || v === undefined ? "" : String(v));
 const round = (v: number) => Math.round(v * 100) / 100;
 
-export function toCsv(readings: Reading[], tiltSpanDeg: number, sweepDeg: number): string {
+export function toCsv(
+  readings: Reading[],
+  tiltSpanDeg: number,
+  sweepDeg: number,
+  offsetCm: number,
+): string {
   const rows = readings.map((r) => {
-    const p = toPoint(r, tiltSpanDeg, sweepDeg);
+    const p = toPoint(r, tiltSpanDeg, sweepDeg, offsetCm);
     return [
       r.row,
       r.xDeg,
@@ -102,6 +165,9 @@ export function toCsv(readings: Reading[], tiltSpanDeg: number, sweepDeg: number
       r.adc,
       r.volts,
       r.cm,
+      r.invalid ? 1 : 0,
+      r.spreadV,
+      r.unstable ? 1 : 0,
       p && round(p.x),
       p && round(p.y),
       p && round(p.z),
@@ -109,5 +175,5 @@ export function toCsv(readings: Reading[], tiltSpanDeg: number, sweepDeg: number
       .map(cell)
       .join(",");
   });
-  return ["row,x_deg,y_microsteps,adc,volts,cm,x,y,z", ...rows].join("\n") + "\n";
+  return ["row,x_deg,y_microsteps,adc,volts,cm,invalid,spread_v,unstable,x,y,z", ...rows].join("\n") + "\n";
 }

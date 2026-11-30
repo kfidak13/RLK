@@ -92,42 +92,62 @@ bool moveAxis(byte stepPin, byte dirPin,
   return true;
 }
 
+// Takes the median of several readings while the motors are stationary. If the
+// readings disagree by more than UNSTABLE_SPREAD_V, it tries again, and marks the
+// point "Unstable" if they still disagree. The spread is printed either way.
+const int SAMPLES = 5;
+const int MAX_RETRIES = 2;
+const float UNSTABLE_SPREAD_V = 0.15;
+
 bool printDistance() {
-  // Average several readings while the motors are stationary.
-  long total = 0;
-  const int samples = 5;
+  int readings[SAMPLES];
+  float spread = 0;
 
-  for (int i = 0; i < samples; i++) {
-    if (checkStop()) return false;
+  for (int attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+    for (int i = 0; i < SAMPLES; i++) {
+      if (checkStop()) return false;
 
-    total += analogRead(SENSOR_PIN);
+      // Insertion sort as we go, so the median is the middle reading.
+      int value = analogRead(SENSOR_PIN);
+      int j = i;
+      for (; j > 0 && readings[j - 1] > value; j--) readings[j] = readings[j - 1];
+      readings[j] = value;
 
-    if (!waitSafely(40)) return false;
+      if (!waitSafely(40)) return false;
+    }
+
+    spread = (readings[SAMPLES - 1] - readings[0]) * ADC_REFERENCE_V / 1023.0;
+    if (spread <= UNSTABLE_SPREAD_V) break;
   }
 
-  float raw = total / float(samples);
+  int raw = readings[SAMPLES / 2];
   float voltage = raw * ADC_REFERENCE_V / 1023.0;
 
   Serial.print("ADC: ");
-  Serial.print(raw, 0);
+  Serial.print(raw);
   Serial.print(" | Voltage: ");
   Serial.print(voltage, 3);
   Serial.print(" V | Distance: ");
 
   if (voltage < 0.1 || raw >= 1020) {
-    Serial.println("Invalid signal - check wiring/power");
-    return true;
-  }
-
-  // Approximate curve fit, NOT a calibrated measurement.
-  float distanceCm = 27.86 * pow(voltage, -1.15);
-
-  if (distanceCm < 10.0 || distanceCm > 80.0) {
-    Serial.println("Outside nominal measuring range");
+    Serial.print("Invalid signal - check wiring/power");
   } else {
-    Serial.print(distanceCm, 1);
-    Serial.println(" cm (approx)");
+    // Approximate curve fit, NOT a calibrated measurement.
+    float distanceCm = 27.86 * pow(voltage, -1.15);
+
+    if (distanceCm < 10.0 || distanceCm > 80.0) {
+      Serial.print("Outside nominal measuring range");
+    } else {
+      Serial.print(distanceCm, 1);
+      Serial.print(" cm (approx)");
+    }
   }
+
+  Serial.print(" | Spread: ");
+  Serial.print(spread, 3);
+  Serial.print(" V");
+  if (spread > UNSTABLE_SPREAD_V) Serial.print(" | Unstable");
+  Serial.println();
 
   return true;
 }

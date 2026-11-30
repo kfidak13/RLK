@@ -6,7 +6,9 @@ import {
   type Reading,
   scanSettingsProblem,
   scanSize,
+  scanWarning,
   sweepMicrosteps,
+  testVerdict,
   toCsv,
   toPoint,
 } from "./sketchLine";
@@ -22,6 +24,9 @@ const reading = (patch: Partial<Reading>): Reading => ({
   adc: 300,
   volts: 1.466,
   cm: 30,
+  invalid: false,
+  spreadV: null,
+  unstable: false,
   ...patch,
 });
 
@@ -35,24 +40,42 @@ describe("parseLine", () => {
       adc: 412,
       volts: 2.013,
       cm: 34.2,
+      invalid: false,
+      spreadV: null,
+      unstable: false,
     }));
 
   it("reads a test line with no position", () =>
     expect(
       parseLine("ADC: 300 | Voltage: 1.466 V | Distance: 18.1 cm (approx)"),
-    ).toEqual({ row: null, rows: null, xDeg: null, yMicrosteps: null, adc: 300, volts: 1.466, cm: 18.1 }));
+    ).toEqual({ row: null, rows: null, xDeg: null, yMicrosteps: null, adc: 300, volts: 1.466, cm: 18.1, invalid: false, spreadV: null, unstable: false }));
 
-  it("reads out-of-range as a reading with no distance", () =>
+  it("reads out-of-range as a reading with no distance that isn't invalid", () =>
     expect(
       parseLine(
         "Row 1/46 | X: 0.0 deg | Y: 0 microsteps | ADC: 40 | Voltage: 0.196 V | Distance: Outside nominal measuring range",
-      )?.cm,
-    ).toBeNull());
+      ),
+    ).toMatchObject({ cm: null, invalid: false }));
 
   it("reads an invalid signal as a reading with no distance", () =>
     expect(
       parseLine("ADC: 3 | Voltage: 0.015 V | Distance: Invalid signal - check wiring/power"),
-    ).toMatchObject({ adc: 3, cm: null }));
+    ).toMatchObject({ adc: 3, cm: null, invalid: true }));
+
+  it("reads the spread the sketch measured", () =>
+    expect(parseLine(`${ROW} | Spread: 0.015 V`)).toMatchObject({ cm: 34.2, spreadV: 0.015, unstable: false }));
+
+  it("reads a point the sketch marked unstable", () =>
+    expect(parseLine(`${ROW} | Spread: 0.782 V | Unstable`)).toMatchObject({
+      cm: 34.2,
+      spreadV: 0.782,
+      unstable: true,
+    }));
+
+  it("reads a spread after an out-of-range distance", () =>
+    expect(
+      parseLine("ADC: 40 | Voltage: 0.196 V | Distance: Outside nominal measuring range | Spread: 0.005 V"),
+    ).toMatchObject({ cm: null, spreadV: 0.005 }));
 
   it("reads a negative position", () =>
     expect(parseLine(ROW.replace("X: 12.4", "X: -1.5"))?.xDeg).toBe(-1.5));
@@ -147,6 +170,63 @@ describe("parseSettings", () => {
     expect(parseSettings(line)).toBeNull());
 });
 
+describe("sensor offset", () => {
+  it("adds the offset to each distance", () =>
+    expect(toPoint(reading({}), 30, 45, 3)!.z).toBeCloseTo(33));
+
+  it("treats a blank offset as none", () =>
+    expect(toPoint(reading({}), 30, 45, NaN)!.z).toBeCloseTo(30));
+});
+
+describe("testVerdict", () => {
+  const at = (cm: number | null, invalid = false) => reading({ row: null, cm, invalid });
+
+  it("calls steady readings steady, with their range", () =>
+    expect(testVerdict([20, 20.4, 19.8, 20.1].map((cm) => at(cm)))).toBe(
+      "Steady: 19.8–20.4 cm across 4 readings.",
+    ));
+
+  it("flags readings that jump around by more than 2 cm", () =>
+    expect(testVerdict([20, 23.5, 19.8].map((cm) => at(cm)))).toMatch(/vary by 3.7 cm/));
+
+  it("blames the wiring for invalid readings", () =>
+    expect(testVerdict([at(20), at(null, true), at(null, true)])).toMatch(
+      /^2 of 3 readings were invalid.*wires/,
+    ));
+
+  it("flags readings the sketch marked unstable, with their worst spread", () =>
+    expect(
+      testVerdict([at(20), { ...at(20.5), unstable: true, spreadV: 0.4 }, { ...at(19), unstable: true, spreadV: 0.78 }]),
+    ).toMatch(/^2 of 3 readings were unstable.*0.78 V/));
+
+  it("asks for a closer target when readings are out of range", () =>
+    expect(testVerdict([at(20), at(null)])).toMatch(/^1 of 2 readings were out of range/));
+
+  it("says when nothing came back", () =>
+    expect(testVerdict([])).toMatch(/No readings came back/));
+});
+
+describe("scanWarning", () => {
+  const many = (n: number, patch: Partial<Reading>) => Array.from({ length: n }, () => reading(patch));
+
+  it("warns when 5% or more of a scan's readings are invalid", () =>
+    expect(scanWarning([...many(95, {}), ...many(5, { cm: null, invalid: true })])).toMatch(
+      /5 readings .* invalid/,
+    ));
+
+  it("stays quiet for a few invalid readings", () =>
+    expect(scanWarning([...many(99, {}), ...many(1, { cm: null, invalid: true })])).toBeNull());
+
+  it("warns when 10% or more of a scan's readings are unstable", () =>
+    expect(scanWarning([...many(90, {}), ...many(10, { unstable: true })])).toMatch(/10 readings .* unstable/));
+
+  it("stays quiet for a few unstable readings", () =>
+    expect(scanWarning([...many(95, {}), ...many(5, { unstable: true })])).toBeNull());
+
+  it("doesn't count out-of-range readings, which are just the background", () =>
+    expect(scanWarning(many(50, { cm: null }))).toBeNull());
+});
+
 describe("nearPoints", () => {
   const at = (cm: number) => ({ x: 0, y: 0, z: cm, cm });
   const points = [at(20), at(35), at(35.1), at(70)];
@@ -159,11 +239,18 @@ describe("nearPoints", () => {
 });
 
 describe("toCsv", () => {
+  it("uses the sensor offset in the 3D columns", () => {
+    const row = toCsv([reading({})], 30, 45, 3).trim().split("\n")[1].split(",");
+    expect(Number(row.at(-1))).toBeCloseTo(33);
+  });
+
   it("has a header and one row per reading, with blanks for missing values", () => {
-    const lines = toCsv([reading({}), reading({ cm: null })], 30, 45).trim().split("\n");
-    expect(lines[0]).toBe("row,x_deg,y_microsteps,adc,volts,cm,x,y,z");
+    const lines = toCsv([reading({ spreadV: 0.015 }), reading({ cm: null, invalid: true })], 30, 45, 0)
+      .trim()
+      .split("\n");
+    expect(lines[0]).toBe("row,x_deg,y_microsteps,adc,volts,cm,invalid,spread_v,unstable,x,y,z");
     expect(lines).toHaveLength(3);
-    expect(lines[1].startsWith("1,22.5,225,300,1.466,30,")).toBe(true);
-    expect(lines[2]).toBe("1,22.5,225,300,1.466,,,,");
+    expect(lines[1].startsWith("1,22.5,225,300,1.466,30,0,0.015,0,")).toBe(true);
+    expect(lines[2]).toBe("1,22.5,225,300,1.466,,1,,0,,,");
   });
 });
