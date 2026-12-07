@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   nearPoints,
+  parseCsv,
   parseLine,
   parseSettings,
   type Reading,
@@ -253,4 +254,25 @@ describe("toCsv", () => {
     expect(lines[1].startsWith("1,22.5,225,300,1.466,30,0,0.015,0,")).toBe(true);
     expect(lines[2]).toBe("1,22.5,225,300,1.466,,1,,0,,,");
   });
+});
+
+describe("parseCsv", () => {
+  it("reads back what Save CSV wrote", () => {
+    const saved = [
+      reading({ row: 1, rows: 2, xDeg: 0, yMicrosteps: 0, spreadV: 0.012 }),
+      reading({ row: 1, rows: 2, xDeg: 1.8, yMicrosteps: 0, cm: null, invalid: true }),
+      reading({ row: 2, rows: 2, xDeg: 1.8, yMicrosteps: 10, cm: 41.5, unstable: true, spreadV: 0.4 }),
+    ];
+    expect(parseCsv(toCsv(saved, 30, 45, 0))).toEqual(saved);
+  });
+
+  it("reads a file from before the invalid and spread columns", () =>
+    expect(parseCsv("row,x_deg,y_microsteps,adc,volts,cm,x,y,z\n1,22.5,225,300,1.466,30,0,0,30\n")).toEqual([
+      reading({ rows: 1 }),
+    ]));
+
+  it.each(["hello", "a,b,c\n1,2,3", "row,x_deg,y_microsteps,adc,volts,cm\n1,oops,0,300,1.4,30", ""])(
+    "refuses %j",
+    (text) => expect(() => parseCsv(text)).toThrow(),
+  );
 });

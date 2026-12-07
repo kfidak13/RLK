@@ -42,6 +42,11 @@ Its distance formula is `27.86 * pow(volts, -1.15)`, valid about 10-80 cm.
 sends the page's X sweep and Y per row settings. Pan = X − sweep / 2;
 tilt = Y × span / 450 − span / 2, where span (degrees of tilt across the full Y travel) is a
 setting on the page. If the sketch's limits or travel change, update the constants in sketchLine.ts.
+The 3D view can also show a surface (`web/lib/surface.ts`): readings are gridded by row and
+column, lone spikes and single holes are fixed from neighbours, unstable and too-far points are
+dropped, and neighbours within 4 cm of each other are joined into triangles. The Smoothing
+setting (0-5 passes) averages each point with neighbours on the same surface. Save 3D model
+writes the surface as an STL, and Load CSV shows a saved scan (`parseCsv` in sketchLine.ts).
 Design: `docs/superpowers/specs/2026-11-12-simple-scan-page-design.md`.
 
 ## Status

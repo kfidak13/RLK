@@ -27,7 +27,10 @@ const Y_TRAVEL_MICROSTEPS = 450;
 // Settle, five readings and a 16-microstep move, as timed in the sketch.
 const SECONDS_PER_POINT = 0.51;
 
-export const sweepMicrosteps = (sweepDeg: number) => Math.round(sweepDeg / X_DEG_PER_MICROSTEP);
+// How far X turns between readings within a row.
+export const X_SAMPLE_DEG = X_SAMPLE_MICROSTEPS * X_DEG_PER_MICROSTEP;
+
+export const sweepMicrosteps =(sweepDeg: number) => Math.round(sweepDeg / X_DEG_PER_MICROSTEP);
 export const sweepDegrees = (microsteps: number) => microsteps * X_DEG_PER_MICROSTEP;
 
 export function scanSettingsProblem(sweepDeg: number, yRowMicrosteps: number): string | null {
@@ -129,16 +132,27 @@ export function toPoint(
   offsetCm = 0,
 ): Point | null {
   if (r.cm === null || r.xDeg === null || r.yMicrosteps === null) return null;
+  return pointAt(r.xDeg, r.yMicrosteps, r.cm, tiltSpanDeg, sweepDeg, offsetCm);
+}
+
+export function pointAt(
+  xDeg: number,
+  yMicrosteps: number,
+  cm: number,
+  tiltSpanDeg: number,
+  sweepDeg: number,
+  offsetCm = 0,
+): Point | null {
   if (!Number.isFinite(tiltSpanDeg)) return null;
-  const pan = ((r.xDeg - sweepDeg / 2) * Math.PI) / 180;
-  const tiltDeg = (r.yMicrosteps * tiltSpanDeg) / Y_TRAVEL_MICROSTEPS - tiltSpanDeg / 2;
+  const pan = ((xDeg - sweepDeg / 2) * Math.PI) / 180;
+  const tiltDeg = (yMicrosteps * tiltSpanDeg) / Y_TRAVEL_MICROSTEPS - tiltSpanDeg / 2;
   const tilt = (tiltDeg * Math.PI) / 180;
-  const distance = r.cm + (Number.isFinite(offsetCm) ? offsetCm : 0);
+  const distance = cm + (Number.isFinite(offsetCm) ? offsetCm : 0);
   return {
     x: distance * Math.cos(tilt) * Math.sin(pan),
     y: distance * Math.sin(tilt),
     z: distance * Math.cos(tilt) * Math.cos(pan),
-    cm: r.cm,
+    cm,
   };
 }
 
@@ -176,4 +190,43 @@ export function toCsv(
       .join(",");
   });
   return ["row,x_deg,y_microsteps,adc,volts,cm,invalid,spread_v,unstable,x,y,z", ...rows].join("\n") + "\n";
+}
+
+// Reads a scan saved with Save CSV, including ones from before the newer columns existed.
+export function parseCsv(text: string): Reading[] {
+  const [header, ...lines] = text.trim().split(/\r?\n/);
+  const names = header.split(",");
+  if (["row", "x_deg", "y_microsteps", "cm"].some((name) => !names.includes(name)))
+    throw new Error("This isn't a scan saved by this page.");
+  const readings = lines
+    .filter((line) => line.trim() !== "")
+    .map((line) => {
+      const cells = line.split(",");
+      const value = (name: string) => {
+        const cell = cells[names.indexOf(name)];
+        return cell === undefined || cell === "" ? null : Number(cell);
+      };
+      return {
+        row: value("row"),
+        rows: null as number | null,
+        xDeg: value("x_deg"),
+        yMicrosteps: value("y_microsteps"),
+        adc: value("adc") ?? 0,
+        volts: value("volts") ?? 0,
+        cm: value("cm"),
+        invalid: value("invalid") === 1,
+        spreadV: value("spread_v"),
+        unstable: value("unstable") === 1,
+      };
+    });
+  const damaged = readings.some(
+    (r) =>
+      !Number.isFinite(r.row) ||
+      !Number.isFinite(r.xDeg) ||
+      !Number.isFinite(r.yMicrosteps) ||
+      (r.cm !== null && !Number.isFinite(r.cm)),
+  );
+  if (readings.length === 0 || damaged) throw new Error("This scan file is empty or damaged.");
+  const rows = Math.max(...readings.map((r) => r.row!));
+  return readings.map((r) => ({ ...r, rows }));
 }

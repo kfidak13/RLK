@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { PointCloud } from "@/components/PointCloud";
 import {
   nearPoints,
+  parseCsv,
   parseLine,
   parseSettings,
   type Point,
@@ -19,6 +20,7 @@ import {
   toPoint,
 } from "@/lib/sketchLine";
 import { parseIntelHex } from "@/lib/intelHex";
+import { buildSurface, surfaceSize, toStl } from "@/lib/surface";
 import { flash } from "@/lib/stk500";
 import { isWebSerialAvailable, openByteLink, openWebSerial, type Transport } from "@/lib/webSerial";
 
@@ -93,6 +95,7 @@ export function ScanApp() {
   const [yRow, setYRow] = useStoredNumber("rlk-y-row", 10);
   const [maxCm, setMaxCm] = useStoredNumber("rlk-max-cm", NaN);
   const [offsetCm, setOffsetCm] = useStoredNumber("rlk-offset-cm", 0);
+  const [smoothing, setSmoothing] = useStoredNumber("rlk-smoothing", 1);
   const [testing, setTesting] = useState(false);
   // Resolves with the next test reading the Arduino sends back.
   const testWaiterRef = useRef<((r: Reading) => void) | null>(null);
@@ -120,6 +123,12 @@ export function ScanApp() {
   );
   const points = useMemo(() => nearPoints(allPoints, maxCm), [allPoints, maxCm]);
   const hidden = allPoints.length - points.length;
+  const surface = useMemo(
+    () =>
+      buildSurface(readings, { tiltSpanDeg: tiltSpan, sweepDeg: scanSweep, offsetCm, maxCm, smoothing }),
+    [readings, tiltSpan, scanSweep, offsetCm, maxCm, smoothing],
+  );
+  const objectSize = surfaceSize(surface);
   const invalidCount = readings.filter((r) => r.invalid).length;
   const unstableCount = readings.filter((r) => r.unstable).length;
   const warning = scanWarning(readings);
@@ -315,15 +324,36 @@ export function ScanApp() {
     await send("s");
   };
 
-  const save = () => {
-    const csv = toCsv(readings, tiltSpan, scanSweep, offsetCm);
-    const url = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+  const download = (text: string, type: string, extension: string) => {
+    const url = URL.createObjectURL(new Blob([text], { type }));
     const link = document.createElement("a");
     link.href = url;
-    link.download = `scan-${new Date().toISOString().replaceAll(":", "-")}.csv`;
+    link.download = `scan-${new Date().toISOString().replaceAll(":", "-")}.${extension}`;
     link.click();
     URL.revokeObjectURL(url);
+  };
+
+  const save = () => {
+    download(toCsv(readings, tiltSpan, scanSweep, offsetCm), "text/csv", "csv");
     setUnsaved(false);
+  };
+
+  const saveModel = () => download(toStl(surface), "model/stl", "stl");
+
+  // Shows a scan saved earlier, with no scanner needed.
+  const loadCsv = async (file: File) => {
+    try {
+      const loaded = parseCsv(await file.text());
+      if (unsaved && !window.confirm("The current scan isn't saved. Replace it?")) return;
+      setReadings(loaded);
+      setLast(null);
+      setUnsaved(false);
+      // The file doesn't record the sweep, but the widest X angle in it is the sweep.
+      setScanSweep(Math.max(...loaded.map((r) => r.xDeg ?? 0)));
+      setMessage(`Loaded ${file.name}: ${loaded.length} readings.`);
+    } catch (e) {
+      setMessage(e instanceof Error ? e.message : "Couldn't read that file.");
+    }
   };
 
   return (
@@ -374,6 +404,30 @@ export function ScanApp() {
         >
           Save CSV
         </button>
+        <label
+          className={`${button} ${scanning ? "pointer-events-none opacity-40" : "cursor-pointer"}`}
+        >
+          Load CSV
+          <input
+            type="file"
+            accept=".csv,text/csv"
+            className="sr-only"
+            disabled={scanning}
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              e.target.value = "";
+              if (file) void loadCsv(file);
+            }}
+          />
+        </label>
+        <button
+          type="button"
+          className={button}
+          disabled={surface.triangles.length === 0 || scanning}
+          onClick={saveModel}
+        >
+          Save 3D model
+        </button>
         <button
           type="button"
           className={`${button} ml-auto`}
@@ -400,6 +454,7 @@ export function ScanApp() {
           value={offsetCm}
           onChange={setOffsetCm}
         />
+        <Setting label="Smoothing" unit="(0-5)" value={smoothing} onChange={setSmoothing} />
         <span className="text-sm text-zinc-400">
           {size
             ? `${size.rows} rows × ${size.pointsPerRow} points, about ${size.minutes} min`
@@ -419,13 +474,16 @@ export function ScanApp() {
         {hidden > 0 ? ` (${hidden} farther points hidden)` : ""}
         {invalidCount > 0 ? ` · ${invalidCount} invalid` : ""}
         {unstableCount > 0 ? ` · ${unstableCount} unstable` : ""}
+        {objectSize && surface.triangles.length > 0
+          ? ` · surface about ${objectSize.width.toFixed(1)} × ${objectSize.height.toFixed(1)} cm, ${objectSize.depth.toFixed(1)} cm deep`
+          : ""}
         {last ? ` · last reading ${describe(last)}` : ""}
         {readings.length > 0 && Number.isNaN(tiltSpan) ? " · set the tilt angle to see the points" : ""}
       </p>
       {warning && <p className="text-sm text-amber-300">{warning}</p>}
 
       <div className="min-h-[60vh] flex-1">
-        <PointCloud points={points} />
+        <PointCloud points={points} surface={surface} />
       </div>
     </main>
   );
